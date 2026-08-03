@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kimi-k3-model
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-model
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: "<RWX_STORAGE_CLASS>"   # EDIT: a ReadWriteMany class with ~1.9TB free (Lambda uses an NFS-backed retain class)
+  resources:
+    requests:
+      # Checkpoint is 1,560,936,091,448 bytes (~1.42 TiB) across 96 safetensors
+      # shards. Leave room for resumable Hugging Face download state and the
+      # tokenizer / custom modeling files.
+      storage: 1900Gi

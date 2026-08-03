@@ -1,0 +1,93 @@
+# Single-node TP8 test: does Kimi K3 fit on ONE 8xB200 node? This sidesteps the
+# cross-node all-reduce entirely (the fabric blocker) — if it fits memory, it
+# serves + benchmarks. Arithmetic says it likely OOMs (TP16 loaded 129.9 GiB/GPU,
+# so TP8 ~= 260 GiB/GPU > 183 unless much of the model is replicated not sharded).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kimi-k3-tp8
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-tp8
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 30
+  nodeSelector:
+    nvidia.com/gpu.product: NVIDIA-B200
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+  containers:
+    - name: vllm
+      image: vllm/vllm-openai:kimi-k3@sha256:fb16b180bd9727600067e16fcd6a6de43fb4db1baf4298ef20b4dbdf6bfa5a0e
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-lc"]
+      args:
+        - |
+          set -euo pipefail
+          echo "single-node TP8 fit test on $(hostname)"
+          exec vllm serve /models/Kimi-K3 \
+            --served-model-name kimi-k3 \
+            --trust-remote-code \
+            --load-format fastsafetensors \
+            --moe-backend auto \
+            --disable-custom-all-reduce \
+            --tensor-parallel-size 8 \
+            --language-model-only \
+            --enable-prefix-caching \
+            --kv-cache-dtype fp8 \
+            --max-model-len 49152 \
+            --max-num-seqs 128 \
+            --max-num-batched-tokens 2048 \
+            --enforce-eager \
+            --no-enable-flashinfer-autotune \
+            --gpu-memory-utilization 0.95 \
+            --host 0.0.0.0 --port 8000 \
+            --no-enable-log-requests --disable-uvicorn-access-log
+      env:
+        - name: NVIDIA_DRIVER_CAPABILITIES
+          value: compute,utility
+        - name: VLLM_ENABLE_K3_LATENT_MOE_TAIL_FUSION
+          value: "0"
+        - name: VLLM_ALLREDUCE_USE_FLASHINFER
+          value: "0"
+        - name: VLLM_USE_V2_MODEL_RUNNER
+          value: "1"
+        - name: VLLM_USE_RUST_FRONTEND
+          value: "1"
+        - name: VLLM_ENGINE_READY_TIMEOUT_S
+          value: "3600"
+        - name: NCCL_DEBUG
+          value: "WARN"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: spawn
+      securityContext:
+        capabilities:
+          add: ["IPC_LOCK"]
+      resources:
+        requests:
+          cpu: "32"
+          memory: 256Gi
+          nvidia.com/gpu: "8"
+        limits:
+          cpu: "128"
+          memory: 2200Gi
+          nvidia.com/gpu: "8"
+      volumeMounts:
+        - name: model
+          mountPath: /models
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: model
+      persistentVolumeClaim:
+        claimName: kimi-k3-model
+        readOnly: true
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi

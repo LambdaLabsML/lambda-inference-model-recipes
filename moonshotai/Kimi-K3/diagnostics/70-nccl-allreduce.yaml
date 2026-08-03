@@ -1,0 +1,176 @@
+# Disposable standalone NCCL test. Apply this only while all 16 GPUs are free:
+#
+#   kubectl apply -f manifests/70-nccl-allreduce.yaml
+#   kubectl -n kimi-k3 logs -f statefulset/kimi-k3-nccl
+#   kubectl delete -f manifests/70-nccl-allreduce.yaml
+#
+# It intentionally uses the same image, RDMA resource, interface selection, and
+# two-pod/8-GPU-per-pod topology as the serving workload, but no vLLM code.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kimi-k3-nccl-headless
+  namespace: kimi-k3
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: kimi-k3-nccl
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: rendezvous
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kimi-k3-nccl
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-nccl
+spec:
+  serviceName: kimi-k3-nccl-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kimi-k3-nccl
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kimi-k3-nccl
+    spec:
+      restartPolicy: Always
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-B200
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: kimi-k3-nccl
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: test
+          image: vllm/vllm-openai:kimi-k3@sha256:fb16b180bd9727600067e16fcd6a6de43fb4db1baf4298ef20b4dbdf6bfa5a0e
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              RANK="${HOSTNAME##*-}"
+              MASTER="kimi-k3-nccl-0.kimi-k3-nccl-headless.kimi-k3.svc.cluster.local"
+              exec torchrun \
+                --nnodes=2 \
+                --nproc-per-node=8 \
+                --node-rank="${RANK}" \
+                --master-addr="${MASTER}" \
+                --master-port=29500 \
+                /opt/kimi-k3-nccl-all-reduce.py
+          env:
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+            - name: NCCL_DEBUG
+              value: INFO
+            - name: NCCL_DEBUG_SUBSYS
+              value: INIT,NET,COLL
+            - name: NCCL_SOCKET_IFNAME
+              value: eth0
+            - name: GLOO_SOCKET_IFNAME
+              value: eth0
+            - name: NCCL_IB_HCA
+              value: "<NCCL_IB_HCA>"   # EDIT: comma-separated fast RDMA HCAs. Lambda: mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12
+            - name: NCCL_DMABUF_ENABLE
+              value: "1"
+            - name: VLLM_WORKER_MULTIPROC_METHOD
+              value: spawn
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"]
+          resources:
+            requests:
+              cpu: "8"
+              memory: 16Gi
+              nvidia.com/gpu: "8"
+              rdma/rdma_shared_device_a: "1"   # EDIT: your RDMA device-plugin resource name
+            limits:
+              cpu: "32"
+              memory: 64Gi
+              nvidia.com/gpu: "8"
+              rdma/rdma_shared_device_a: "1"   # EDIT: your RDMA device-plugin resource name
+          ports:
+            - name: rendezvous
+              containerPort: 29500
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
+            - name: test-script
+              mountPath: /opt/kimi-k3-nccl-all-reduce.py
+              subPath: nccl_all_reduce.py
+              readOnly: true
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+        - name: test-script
+          configMap:
+            name: kimi-k3-nccl-script
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kimi-k3-nccl-script
+  namespace: kimi-k3
+data:
+  nccl_all_reduce.py: |
+    """Small standalone NCCL smoke test for the two-node Kimi K3 topology."""
+
+    from __future__ import annotations
+
+    import os
+    import time
+
+    import torch
+    import torch.distributed as dist
+
+
+    def main() -> None:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        torch.cuda.set_device(local_rank)
+
+        dist.init_process_group(backend="nccl")
+        device = torch.device("cuda", local_rank)
+
+        for payload_mib in (1, 64):
+            payload = torch.ones(payload_mib * 1024 * 1024 // 4, device=device)
+            dist.barrier()
+            started = time.monotonic()
+            if rank == 0:
+                print(f"all_reduce start payload_mib={payload_mib} world_size={world_size}", flush=True)
+            dist.all_reduce(payload)
+            torch.cuda.synchronize()
+            elapsed = time.monotonic() - started
+            expected = float(world_size)
+            actual = float(payload[0].item())
+            if abs(actual - expected) > 1e-5:
+                raise RuntimeError(f"bad reduction result: got {actual}, expected {expected}")
+            if rank == 0:
+                print(f"all_reduce done payload_mib={payload_mib} seconds={elapsed:.3f}", flush=True)
+            del payload
+
+        dist.barrier()
+        if rank == 0:
+            print("NCCL_ALL_REDUCE_PASS", flush=True)
+        dist.destroy_process_group()
+
+
+    if __name__ == "__main__":
+        main()
