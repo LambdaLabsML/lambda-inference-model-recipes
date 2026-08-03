@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kimi-k3
+  labels:
+    app.kubernetes.io/part-of: kimi-k3-experiments
+    app.kubernetes.io/managed-by: kubectl

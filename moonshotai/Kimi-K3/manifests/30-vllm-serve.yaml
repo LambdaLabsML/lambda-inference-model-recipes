@@ -1,0 +1,346 @@
+# Kimi K3 (2.8T MXFP4) served as ONE replica across both 8xB200 workers = 16 GPUs.
+# vLLM native multi-node launcher (--nnodes/--node-rank + HEAD_ADDR): NO Ray/LWS.
+# Both pods run an identical `vllm serve`; node-rank is derived from the pod
+# ordinal. Only rank-0 (kimi-k3-0) exposes the OpenAI API on :8000.
+#
+# Production profile (no speculative decoding): TP8 within each node and PP2
+# across the nodes. This keeps tensor-parallel collectives on NVLink while the
+# cross-node path uses pipeline point-to-point traffic.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kimi-k3-headless
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-vllm
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: kimi-k3-vllm
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kimi-k3
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-vllm
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  type: ClusterIP
+  # Route the OpenAI API only to rank-0, the single API server in the group.
+  selector:
+    app.kubernetes.io/name: kimi-k3-vllm
+    statefulset.kubernetes.io/pod-name: kimi-k3-0
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kimi-k3
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-vllm
+    app.kubernetes.io/component: serve-tp8-pp2
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  serviceName: kimi-k3-headless
+  replicas: 2
+  # Both ranks must come up together for the distributed group to form.
+  podManagementPolicy: Parallel
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kimi-k3-vllm
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kimi-k3-vllm
+        app.kubernetes.io/component: serve-tp8-pp2
+        app.kubernetes.io/part-of: kimi-k3-experiments
+    spec:
+      # The distributed group takes a long time to tear down cleanly.
+      terminationGracePeriodSeconds: 120
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-B200
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      # Exactly one rank per physical GPU node.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: kimi-k3-vllm
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: wait-for-model
+          image: vllm/vllm-openai:kimi-k3@sha256:fb16b180bd9727600067e16fcd6a6de43fb4db1baf4298ef20b4dbdf6bfa5a0e
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              if [[ "${KIMI_EMPTY_WEIGHTS}" == "1" ]]; then
+                echo "empty-weight mode: skipping the safetensors completion marker"
+                exit 0
+              fi
+              marker=/models/Kimi-K3/.download-complete-9f62e4e9fffbd0a83ddd60e1c209d828994b3569-96shards
+              until [[ -s "${marker}" ]]; do
+                echo "waiting for ${marker}"
+                sleep 30
+              done
+              test -s /models/Kimi-K3/model.safetensors.index.json
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: model
+              mountPath: /models
+              readOnly: true
+          env:
+            - name: KIMI_EMPTY_WEIGHTS
+              value: "0"
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:kimi-k3@sha256:fb16b180bd9727600067e16fcd6a6de43fb4db1baf4298ef20b4dbdf6bfa5a0e
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              RANK="${HOSTNAME##*-}"
+              MODEL=/models/Kimi-K3
+              LOAD_FORMAT=fastsafetensors
+              REVISION_ARGS=()
+              if [[ "${KIMI_EMPTY_WEIGHTS}" == "1" ]]; then
+                MODEL=moonshotai/Kimi-K3
+                LOAD_FORMAT=dummy
+                REVISION_ARGS=(
+                  --revision 9f62e4e9fffbd0a83ddd60e1c209d828994b3569
+                  --code-revision 9f62e4e9fffbd0a83ddd60e1c209d828994b3569
+                  --download-dir /models/hf-cache)
+              fi
+              # Multi-node TP8 + PP2 (recipe strategy `multi_node_tp_pp`): TP8
+              # within each node (NVLink all-reduce — works), pipeline-parallel
+              # across the 2 nodes (point-to-point send/recv, NOT a 16-way
+              # all-reduce). A 16-way cross-node Kimi all-reduce selects the
+              # image's NVL72-only FlashInfer MNNVL path and deadlocks, so PP
+              # sidesteps it. This configuration used ~96.5 GiB/GPU after load.
+              MASTER="kimi-k3-0.kimi-k3-headless.${POD_NAMESPACE}.svc.cluster.local"
+              echo "pod=${HOSTNAME} node-rank=${RANK} master=${MASTER} model=${MODEL} load-format=${LOAD_FORMAT}"
+              COMMON=("${MODEL}"
+                --served-model-name kimi-k3
+                --trust-remote-code
+                --load-format "${LOAD_FORMAT}"
+                "${REVISION_ARGS[@]}"
+                --moe-backend flashinfer_trtllm
+                -cc.pass_config.fuse_allreduce_rms=False
+                --disable-custom-all-reduce
+                --distributed-timeout-seconds 3600
+                --tensor-parallel-size 8
+                --pipeline-parallel-size 2
+                --nnodes 2
+                --node-rank "${RANK}"
+                --master-addr "${MASTER}"
+                --master-port 29501
+                --language-model-only
+                --enable-prefix-caching
+                --kv-cache-dtype fp8
+                --attention-config '{"mla_prefill_backend":"FLASHINFER","use_prefill_query_quantization":true}'
+                --max-model-len 49152
+                --max-num-seqs 128
+                --max-num-batched-tokens 2048
+                --no-enable-flashinfer-autotune
+                --kernel-config '{"enable_cutedsl_warmup":false,"enable_jit_warmup":false}'
+                --gpu-memory-utilization 0.85
+                --enable-auto-tool-choice
+                --tool-call-parser kimi_k3
+                --reasoning-parser kimi_k3)
+              # CUDA graphs are enabled, matching the benchmarked configuration.
+              if [ "${RANK}" = "0" ]; then
+                exec vllm serve "${COMMON[@]}" \
+                  --host 0.0.0.0 --port 8000 \
+                  --no-enable-log-requests --disable-uvicorn-access-log
+              else
+                exec vllm serve "${COMMON[@]}" --headless
+              fi
+          env:
+            - name: KIMI_EMPTY_WEIGHTS
+              value: "0"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+            # --- Kimi K3 Blackwell recipe env (vllm-project/recipes) ---
+            # The latent-MoE tail fusion op uses CUDA symmetric memory
+            # (symm_mem.rendezvous), which needs a single NVLink/MNNVL domain
+            # (NVL72). On 2 separate B200 nodes it fails: "Failed to send fd".
+            # Disable it (the Blackwell recipe profile assumes NVL72).
+            - name: VLLM_ENABLE_K3_LATENT_MOE_TAIL_FUSION
+              value: "0"
+            # Must be 0 here: with =1 the flashinfer all-reduce auto-selects the
+            # MNNVL (multi-node NVLink) backend and hangs on the first profiling
+            # all-reduce, since these 2 nodes have no cross-node NVLink. The
+            # pinned vLLM image's Kimi LatentMoERunner bypasses this flag, so the
+            # sitecustomize patch below also forces that path onto standard NCCL.
+            # Third NVL72-only feature disabled, alongside custom-all-reduce +
+            # tail-fusion.
+            - name: VLLM_ALLREDUCE_USE_FLASHINFER
+              value: "0"
+            # V2 model runner (=1, recipe default) crashes under sustained load:
+            # IndexError in num_accepted_tokens_gpu.index_fill_ (postprocess_state)
+            # — a pre-release bug. It's optional per the recipe guide, so disable.
+            - name: VLLM_USE_V2_MODEL_RUNNER
+              value: "0"
+            - name: VLLM_USE_RUST_FRONTEND
+              value: "1"
+            - name: PYTHONPATH
+              value: /opt/kimi-k3-patches
+            - name: VLLM_ENGINE_READY_TIMEOUT_S
+              value: "3600"
+            # Skip the deep_gemm/cutedsl kernel warmup that spins for 24min+ at
+            # this scale; kernels JIT lazily on first request instead. Profiling
+            # (the collective-heavy step) already passes, so this reaches ready.
+            - name: VLLM_DEEP_GEMM_WARMUP
+              value: "skip"
+            # --- Multi-node / RDMA fabric ---
+            # GPUDirect RDMA data plane: use the dmabuf path (kernel 6.8 /
+            # driver 580 / CUDA 13).
+            - name: NCCL_DMABUF_ENABLE
+              value: "1"
+            # NCCL bootstrap (OOB) over the pod overlay; RDMA data goes over IB.
+            - name: NCCL_SOCKET_IFNAME
+              value: "eth0"
+            - name: GLOO_SOCKET_IFNAME
+              value: "eth0"
+            # Use the 8 NDR 400 Gb/s compute rails for RDMA data (mlx5_5-12);
+            # mlx5_0 is RoCE, 1-4 are slow 100 Gb/s links.
+            - name: NCCL_IB_HCA
+              value: "mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12"
+            # IB + GPUDirect RDMA enabled. A standalone 16-rank NCCL all-reduce
+            # passes with this exact rail selection; the old TP16 hang was the
+            # Kimi MNNVL backend, not an RDMA transport failure.
+            - name: NCCL_DEBUG
+              value: "WARN"
+            - name: VLLM_WORKER_MULTIPROC_METHOD
+              value: spawn
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          # IPC_LOCK is required for RDMA/InfiniBand memory registration
+          # (pinning). Without it, cross-node NCCL QP setup hangs.
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"]
+          resources:
+            requests:
+              cpu: "32"
+              memory: 256Gi
+              nvidia.com/gpu: "8"
+              rdma/rdma_shared_device_a: "1"
+            limits:
+              cpu: "128"
+              memory: 2200Gi
+              nvidia.com/gpu: "8"
+              rdma/rdma_shared_device_a: "1"
+          # Allow up to two hours for rank-0 to load and warm up. Rank-1 has no
+          # API server; rank-0 health is the distributed group's readiness gate.
+          startupProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  R="${HOSTNAME##*-}"
+                  if [[ "${R}" != "0" ]]; then exit 0; fi
+                  /usr/bin/python3 -S -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 480
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  R="${HOSTNAME##*-}"
+                  if [[ "${R}" != "0" ]]; then exit 0; fi
+                  /usr/bin/python3 -S -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 6
+          volumeMounts:
+            - name: model
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+            - name: kimi-k3-patches
+              mountPath: /opt/kimi-k3-patches/sitecustomize.py
+              subPath: sitecustomize.py
+              readOnly: true
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: kimi-k3-model
+            readOnly: true
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Gi
+        - name: kimi-k3-patches
+          configMap:
+            name: kimi-k3-patches
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kimi-k3-patches
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-vllm
+    app.kubernetes.io/part-of: kimi-k3-experiments
+data:
+  sitecustomize.py: |
+    """Disable Kimi K3's NVL72-only fused all-reduce or fail startup."""
+
+    import os
+    import sys
+
+    if os.environ.get("VLLM_ALLREDUCE_USE_FLASHINFER", "0") == "0":
+        try:
+            import vllm.model_executor.layers.fused_allreduce_gemma_rms_norm as _ar
+
+            def _flashinfer_disabled(*_args, **_kwargs):
+                return False, 0
+
+            _ar._can_use_flashinfer = _flashinfer_disabled
+            print("Kimi K3 off-NVLink all-reduce patch installed", file=sys.stderr)
+        except Exception as exc:
+            print(
+                f"fatal: Kimi K3 off-NVLink all-reduce patch failed: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            os._exit(78)

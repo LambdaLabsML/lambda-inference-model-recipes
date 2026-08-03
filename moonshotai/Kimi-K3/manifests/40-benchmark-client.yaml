@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kimi-k3-benchmark-client
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-benchmark-client
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  restartPolicy: Never
+  # No GPU request: keep benchmark tokenization and HTTP load generation off
+  # the two serving workers. Must NOT land on a GPU worker either, so that the
+  # 16 GPUs stay dedicated to the model.
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values: ["true"]
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: benchmark
+      image: vllm/vllm-openai:kimi-k3@sha256:fb16b180bd9727600067e16fcd6a6de43fb4db1baf4298ef20b4dbdf6bfa5a0e
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "172800"]
+      resources:
+        requests:
+          cpu: "2"
+          memory: 4Gi
+        limits:
+          cpu: "16"
+          memory: 24Gi
+      volumeMounts:
+        - name: model
+          mountPath: /models
+          readOnly: true
+        - name: results
+          mountPath: /results
+  volumes:
+    - name: model
+      persistentVolumeClaim:
+        claimName: kimi-k3-model
+        readOnly: true
+    - name: results
+      emptyDir: {}

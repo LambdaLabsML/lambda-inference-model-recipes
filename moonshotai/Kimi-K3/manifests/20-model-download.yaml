@@ -1,0 +1,78 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kimi-k3-model-download-9f62e4e9
+  namespace: kimi-k3
+  labels:
+    app.kubernetes.io/name: kimi-k3-model-download
+    app.kubernetes.io/part-of: kimi-k3-experiments
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 172800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kimi-k3-model-download
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: download
+          image: python:3.12-slim@sha256:cab2dbf575e971934a81e4622f5aba17aa7929719bd7e31033a3a83b97fd0464
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              model_dir=/models/Kimi-K3
+              revision=9f62e4e9fffbd0a83ddd60e1c209d828994b3569
+              # Marker is keyed to the expected shard count so a partial/aborted
+              # download or a different revision never looks complete.
+              marker="${model_dir}/.download-complete-${revision}-96shards"
+              mkdir -p "${model_dir}"
+              if [[ -f "${marker}" ]]; then
+                echo "checkpoint already present: ${marker}"
+                exit 0
+              fi
+              python -m pip install --no-cache-dir --disable-pip-version-check \
+                "huggingface_hub>=0.35,<1" "hf_transfer>=0.1.8"
+              export HF_HUB_ENABLE_HF_TRANSFER=1
+              python - <<'PY'
+              from huggingface_hub import snapshot_download
+
+              snapshot_download(
+                  repo_id="moonshotai/Kimi-K3",
+                  revision="9f62e4e9fffbd0a83ddd60e1c209d828994b3569",
+                  local_dir="/models/Kimi-K3",
+                  max_workers=16,
+                  # Weights + tokenizer + custom modeling (*.py) required by
+                  # trust_remote_code. Skip the original consolidated pt if any.
+                  allow_patterns=[
+                      "*.safetensors",
+                      "*.json",
+                      "*.py",
+                      "*.txt",
+                      "*.model",
+                      "tokenizer*",
+                  ],
+              )
+              PY
+              test -s "${model_dir}/model.safetensors.index.json"
+              shards="$(find "${model_dir}" -maxdepth 1 -name 'model-*.safetensors' | wc -l)"
+              echo "safetensors shards found: ${shards}"
+              test "${shards}" -eq 96
+              date -u +%FT%TZ > "${marker}"
+              echo "checkpoint download verified (${shards} shards)"
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              cpu: "8"
+              memory: 32Gi
+          volumeMounts:
+            - name: model
+              mountPath: /models
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: kimi-k3-model
