@@ -32,19 +32,19 @@ run() {
 
 case "${1:-smoke}" in
   smoke)
-    # Cheap correctness/warmup check before the expensive 600-prompt run.
-    run kimi-k3-tep16-smoke-32k-2k.json \
-      --input-len 32768 --output-len 2048 --request-rate 1 \
+    # Cheap correctness check at the same sequence lengths as the result run.
+    run kimi-k3-tp8-pp2-smoke-8k-2k.json \
+      --input-len 8192 --output-len 2048 --request-rate inf \
       --max-concurrency 4 --num-prompts 4 --num-warmups 0
     ;;
-  baseline)
-    # Coding-agent workload, identical shape to the GLM-5.2 baseline.
-    run kimi-k3-tep16-32k-2k-1rps.json \
-      --input-len 32768 --output-len 2048 --request-rate 1 \
-      --max-concurrency 128 --num-prompts 600 --num-warmups 10
+  benchmark)
+    # Exact workload used for the published 298.33 tok/s reference result.
+    run kimi-k3-tp8-pp2-8k-2k-c32-512prompts.json \
+      --input-len 8192 --output-len 2048 --request-rate inf \
+      --max-concurrency 32 --num-prompts 512
     ;;
   *)
-    echo "usage: $0 {smoke|baseline}" >&2
+    echo "usage: $0 {smoke|benchmark}" >&2
     exit 2
     ;;
 esac

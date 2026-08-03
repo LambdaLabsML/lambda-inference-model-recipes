@@ -1,8 +1,8 @@
 # Disposable standalone NCCL test. Apply this only while all 16 GPUs are free:
 #
-#   kubectl apply -f manifests/70-nccl-allreduce.yaml
+#   kubectl apply -f diagnostics/70-nccl-allreduce.yaml
 #   kubectl -n kimi-k3 logs -f statefulset/kimi-k3-nccl
-#   kubectl delete -f manifests/70-nccl-allreduce.yaml
+#   kubectl delete -f diagnostics/70-nccl-allreduce.yaml
 #
 # It intentionally uses the same image, RDMA resource, interface selection, and
 # two-pod/8-GPU-per-pod topology as the serving workload, but no vLLM code.
@@ -84,11 +84,9 @@ spec:
             - name: GLOO_SOCKET_IFNAME
               value: eth0
             - name: NCCL_IB_HCA
-              value: "<NCCL_IB_HCA>"   # EDIT: comma-separated fast RDMA HCAs. Lambda: mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12
+              value: "mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12"
             - name: NCCL_DMABUF_ENABLE
               value: "1"
-            - name: VLLM_WORKER_MULTIPROC_METHOD
-              value: spawn
           securityContext:
             capabilities:
               add: ["IPC_LOCK"]
@@ -97,12 +95,12 @@ spec:
               cpu: "8"
               memory: 16Gi
               nvidia.com/gpu: "8"
-              rdma/rdma_shared_device_a: "1"   # EDIT: your RDMA device-plugin resource name
+              rdma/rdma_shared_device_a: "1"
             limits:
               cpu: "32"
               memory: 64Gi
               nvidia.com/gpu: "8"
-              rdma/rdma_shared_device_a: "1"   # EDIT: your RDMA device-plugin resource name
+              rdma/rdma_shared_device_a: "1"
           ports:
             - name: rendezvous
               containerPort: 29500

@@ -24,9 +24,10 @@ spec:
             - |
               set -euo pipefail
               model_dir=/models/Kimi-K3
+              revision=9f62e4e9fffbd0a83ddd60e1c209d828994b3569
               # Marker is keyed to the expected shard count so a partial/aborted
-              # download never looks complete to the serving init container.
-              marker="${model_dir}/.download-complete-96shards"
+              # download or a different revision never looks complete.
+              marker="${model_dir}/.download-complete-${revision}-96shards"
               mkdir -p "${model_dir}"
               if [[ -f "${marker}" ]]; then
                 echo "checkpoint already present: ${marker}"
@@ -40,6 +41,7 @@ spec:
 
               snapshot_download(
                   repo_id="moonshotai/Kimi-K3",
+                  revision="9f62e4e9fffbd0a83ddd60e1c209d828994b3569",
                   local_dir="/models/Kimi-K3",
                   max_workers=16,
                   # Weights + tokenizer + custom modeling (*.py) required by
