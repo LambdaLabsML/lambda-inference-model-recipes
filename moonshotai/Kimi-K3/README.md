@@ -17,10 +17,10 @@ fits on no single node.
 - **~1.9 TB** free in the `lambda-nfs-retain` ReadWriteMany storage class.
 - The pre-release image **`vllm/vllm-openai:kimi-k3`** (min vLLM 0.27.0).
 
-## Lambda defaults and other clusters
+## Cluster-specific values
 
-The manifests are ready for Lambda Managed Kubernetes. Change these only for another
-cluster:
+The checked-in values below were discovered and tested on a Lambda Managed Kubernetes
+1-Click Cluster. They are defaults for that environment, not portable Kubernetes constants:
 
 | Where | Field | Set to |
 |---|---|---|
@@ -29,33 +29,73 @@ cluster:
 | serve + diagnostic manifests | `rdma/rdma_shared_device_a` | your RDMA device-plugin resource |
 | serve + diagnostic manifests | `NCCL_IB_HCA` | your fast RDMA HCAs |
 
-The topology assumes exactly two nodes with eight GPUs each. Do not change `replicas`, TP,
-or PP independently.
-
-## Deploy
+Before deploying, confirm what your cluster actually advertises:
 
 ```bash
-kubectl apply -f manifests/00-namespace.yaml
-kubectl apply -f manifests/10-model-cache.yaml      # ~1.9 TB RWX PVC
-kubectl apply -f manifests/20-model-download.yaml   # snapshot_download, verifies 96 shards
-kubectl apply -f manifests/30-vllm-serve.yaml       # 2-pod StatefulSet + headless + API Service
-kubectl -n kimi-k3 rollout status statefulset/kimi-k3 --timeout=120m
+kubectl get nodes -L nvidia.com/gpu.product
+kubectl get storageclass
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.allocatable.rdma/rdma_shared_device_a}{"\n"}{end}'
+kubectl -n nvidia-network-operator get pods -o wide
 ```
 
-The download is pinned to Hugging Face revision
-`9f62e4e9fffbd0a83ddd60e1c209d828994b3569`. The serving init container blocks on its
-revision-keyed completion marker, so all four manifests can be applied up front.
-Only **rank-0** (`kimi-k3-0`) serves the OpenAI API; the `kimi-k3` ClusterIP Service
-routes to it. Rank-1 is a `--headless` worker.
+Discover the active high-speed interfaces on a GPU node before changing `NCCL_IB_HCA`;
+do not guess HCA names from the Kubernetes node name. The topology assumes exactly two
+nodes with eight GPUs each. Do not change `replicas`, TP, or PP independently.
 
-## Verify
+## 1. Set up Kubernetes
+
+Use the helper from this directory. `KUBECTL` can be a wrapper that already supplies the
+correct kubeconfig.
+
+```bash
+./deploy.sh setup
+```
+
+This server-side dry-runs and then creates the `kimi-k3` namespace and ~1.9 TB RWX PVC.
+It does not download weights or allocate GPUs.
+
+## 2. Test with empty weights
+
+Run the base smoke test before downloading the 1.56 TB checkpoint:
+
+```bash
+./deploy.sh test-empty
+./deploy.sh clean-empty
+```
+
+The test creates an isolated `kimi-k3-empty` namespace, starts the real two-node Kimi K3
+architecture with vLLM `--load-format dummy`, and verifies `/v1/models` plus a 256-token
+completion. It requires 256 returned tokens and zero container restarts. It still allocates
+all 16 GPUs and exercises distributed initialization and generation, but
+it generates random weights instead of reading the full checkpoint. Output is meaningless:
+this is a deployment smoke test, never a quality or performance benchmark. The remote model
+configuration, code, and tokenizer are pinned to revision
+`9f62e4e9fffbd0a83ddd60e1c209d828994b3569`, so the pods need Hugging Face egress.
+
+`clean-empty` removes only the isolated empty-test namespace and workloads. It does not
+delete the full-weight namespace or model PVC.
+
+## 3. Run with full weights
+
+```bash
+./deploy.sh run-full
+```
+
+This starts the revision-keyed model-download Job, verifies all 96 shards, applies the
+serving and benchmark manifests, and waits for the two-pod StatefulSet. The download is
+pinned to Hugging Face revision `9f62e4e9fffbd0a83ddd60e1c209d828994b3569`.
+The serving init container blocks on the matching completion marker. Only **rank 0**
+(`kimi-k3-0`) serves the OpenAI API; the `kimi-k3` ClusterIP Service routes to it, while
+rank 1 is a `--headless` worker.
+
+Verify the full-weight API:
 
 ```bash
 kubectl -n kimi-k3 port-forward svc/kimi-k3 8000:8000 &
 curl -s http://localhost:8000/v1/models        # expect "kimi-k3"
 ```
 
-## Benchmark
+### Benchmark
 
 Runs in-cluster from a no-GPU client pod (mounts the model PVC read-only for the tokenizer):
 
@@ -114,6 +154,8 @@ kubectl delete -f diagnostics/70-nccl-allreduce.yaml
 
 ```
 manifests/     00 namespace · 10 model-cache PVC · 20 model-download Job · 30 vLLM serve · 40 bench client
+empty-test/    isolated Kustomize overlay for random-weight distributed smoke testing
 diagnostics/   70 standalone 16-rank NCCL all-reduce fabric test
+deploy.sh      setup · test-empty · clean-empty · run-full workflow
 run-kimi-bench.sh
 ```

@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: kimi-k3-model-download
+  name: kimi-k3-model-download-9f62e4e9
   namespace: kimi-k3
   labels:
     app.kubernetes.io/name: kimi-k3-model-download

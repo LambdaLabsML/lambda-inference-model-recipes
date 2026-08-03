@@ -94,6 +94,10 @@ spec:
           args:
             - |
               set -euo pipefail
+              if [[ "${KIMI_EMPTY_WEIGHTS}" == "1" ]]; then
+                echo "empty-weight mode: skipping the safetensors completion marker"
+                exit 0
+              fi
               marker=/models/Kimi-K3/.download-complete-9f62e4e9fffbd0a83ddd60e1c209d828994b3569-96shards
               until [[ -s "${marker}" ]]; do
                 echo "waiting for ${marker}"
@@ -111,6 +115,9 @@ spec:
             - name: model
               mountPath: /models
               readOnly: true
+          env:
+            - name: KIMI_EMPTY_WEIGHTS
+              value: "0"
       containers:
         - name: vllm
           image: vllm/vllm-openai:kimi-k3@sha256:fb16b180bd9727600067e16fcd6a6de43fb4db1baf4298ef20b4dbdf6bfa5a0e
@@ -120,18 +127,30 @@ spec:
             - |
               set -euo pipefail
               RANK="${HOSTNAME##*-}"
+              MODEL=/models/Kimi-K3
+              LOAD_FORMAT=fastsafetensors
+              REVISION_ARGS=()
+              if [[ "${KIMI_EMPTY_WEIGHTS}" == "1" ]]; then
+                MODEL=moonshotai/Kimi-K3
+                LOAD_FORMAT=dummy
+                REVISION_ARGS=(
+                  --revision 9f62e4e9fffbd0a83ddd60e1c209d828994b3569
+                  --code-revision 9f62e4e9fffbd0a83ddd60e1c209d828994b3569
+                  --download-dir /models/hf-cache)
+              fi
               # Multi-node TP8 + PP2 (recipe strategy `multi_node_tp_pp`): TP8
               # within each node (NVLink all-reduce — works), pipeline-parallel
               # across the 2 nodes (point-to-point send/recv, NOT a 16-way
               # all-reduce). A 16-way cross-node Kimi all-reduce selects the
               # image's NVL72-only FlashInfer MNNVL path and deadlocks, so PP
               # sidesteps it. This configuration used ~96.5 GiB/GPU after load.
-              MASTER="kimi-k3-0.kimi-k3-headless.kimi-k3.svc.cluster.local"
-              echo "pod=${HOSTNAME} node-rank=${RANK} master=${MASTER}"
-              COMMON=(/models/Kimi-K3
+              MASTER="kimi-k3-0.kimi-k3-headless.${POD_NAMESPACE}.svc.cluster.local"
+              echo "pod=${HOSTNAME} node-rank=${RANK} master=${MASTER} model=${MODEL} load-format=${LOAD_FORMAT}"
+              COMMON=("${MODEL}"
                 --served-model-name kimi-k3
                 --trust-remote-code
-                --load-format fastsafetensors
+                --load-format "${LOAD_FORMAT}"
+                "${REVISION_ARGS[@]}"
                 --moe-backend flashinfer_trtllm
                 -cc.pass_config.fuse_allreduce_rms=False
                 --disable-custom-all-reduce
@@ -164,6 +183,12 @@ spec:
                 exec vllm serve "${COMMON[@]}" --headless
               fi
           env:
+            - name: KIMI_EMPTY_WEIGHTS
+              value: "0"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: compute,utility
             # --- Kimi K3 Blackwell recipe env (vllm-project/recipes) ---
